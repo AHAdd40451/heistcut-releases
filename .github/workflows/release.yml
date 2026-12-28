@@ -10,15 +10,17 @@
 #            (latest.json; installed apps read it from the latest release here)
 # The eSigner secrets are given only to the tauri-action step, as environment variables.
 #
-# Tauri's signCommand hook signs the app .exe before it is packed, the NSIS plugins, the setup .exe,
-# its uninstaller and the .msi (about 12 eSigner signings a build).
+# Signings cost money: 240 a YEAR for all our apps together. A release uses 2: the app .exe and the setup .exe.
+# The installer's helper DLLs reuse copies signed in an earlier RepoSentry release (the same files). There is no .msi
+# (it cost 4 more), and the uninstaller isn't signed.
+# Runs only with owner_said_yes=true. dry_run=true makes a test build: nothing signed, nothing published.
 # The video tools are not in the installers: the app downloads the packs published by
 # tools-release.yml ("tools-<version>"), listed with size and SHA-256 in the source's
 # apps/desktop/src/engine/tools-manifest.json. The check below verifies those packs too.
 #
 # The release is created as a draft and published only after every shipped file is checked.
 # Run: Actions → "Release desktop app" → Run workflow, or
-#   gh workflow run release.yml -R AHAdd40451/heistcut-releases -f version=0.4.4
+#   gh workflow run release.yml -R AHAdd40451/heistcut-releases -f version=0.4.4 -f owner_said_yes=true
 name: Release desktop app
 
 on:
@@ -32,6 +34,14 @@ on:
         default: main
       allow_unsigned:
         description: "Allow an unsigned build (testing only)"
+        type: boolean
+        default: false
+      owner_said_yes:
+        description: "The owner clearly said yes to THIS release (signing costs money: 2 of 240 a year, shared by all apps)"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Test build: signs nothing and publishes nothing"
         type: boolean
         default: false
 
@@ -49,7 +59,16 @@ jobs:
       API_URL: ${{ vars.API_URL }}
       HAS_SIGNER: ${{ secrets.ES_USERNAME != '' && secrets.ES_PASSWORD != '' && secrets.CREDENTIAL_ID != '' && secrets.ES_TOTP_SECRET != '' }}
       ALLOW_UNSIGNED: ${{ github.event.inputs.allow_unsigned }}
+      DRY_RUN: ${{ github.event.inputs.dry_run }}
+      OWNER_SAID_YES: ${{ github.event.inputs.owner_said_yes }}
     steps:
+      - name: Has the owner said yes?
+        shell: bash
+        working-directory: .
+        run: |
+          if [ "$DRY_RUN" = "true" ] || [ "$OWNER_SAID_YES" = "true" ]; then exit 0; fi
+          echo "::error::This release signs with SSL.com, which costs money. Ask the owner first, then run it with -f owner_said_yes=true. For a test build use -f dry_run=true."; exit 1
+
       - name: Check out private source (read-only deploy key)
         uses: actions/checkout@v4
         with:
@@ -123,6 +142,14 @@ jobs:
             'TSA_URL=http://ts.ssl.com',
             'TSA_LEGACY_URL=http://ts.ssl.com/legacy')
 
+          # The installer's helper DLLs were signed in an earlier release: take them from there instead of signing them again.
+          $old = Join-Path $env:RUNNER_TEMP 'signed-release.exe'
+          Invoke-WebRequest 'https://github.com/AHAdd40451/reposentry-releases/releases/download/v1.4.53/RepoSentry_1.4.53_x64-setup.exe' -OutFile $old
+          7z e $old "-o$env:RUNNER_TEMP\signed-helpers" '$PLUGINSDIR\*.dll' -y | Out-Null
+          Get-ChildItem "$env:RUNNER_TEMP\signed-helpers" -Filter *.dll -ErrorAction SilentlyContinue | ForEach-Object {
+            if ((Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid') { Remove-Item $_.FullName } else { Write-Output "signed helper: $($_.Name)" }
+          }
+
           # Tauri calls this for every Windows file it signs. Secrets come from the environment,
           # never from the command line Tauri prints. Java is called directly so cmd.exe can't
           # mangle special characters in the password. Each try is counted in signings.log.
@@ -130,30 +157,46 @@ jobs:
           @'
           param([Parameter(Mandatory)][string]$File)
           $ErrorActionPreference = 'Stop'
+          $name = Split-Path $File -Leaf
+          # Signings cost money (240 a year for all our apps): only the app .exe and the setup .exe get one.
+          # Tauri also hands over the installer's helper DLLs and its uninstaller.
+          if ($name -notlike '*.exe') {
+            $copy = Join-Path $env:RUNNER_TEMP "signed-helpers\$name"
+            if (Test-Path -LiteralPath $copy) {
+              # A helper we signed in an earlier release: use that copy when it is the same file. Signing only
+              # changes the checksum and the certificate entry in the header, and adds the signature at the end.
+              function Plain([string]$p, [int]$len) {
+                $b = [IO.File]::ReadAllBytes($p); $pe = [BitConverter]::ToInt32($b, 60)
+                $dir = if ([BitConverter]::ToUInt16($b, $pe + 24) -eq 0x20b) { 168 } else { 152 }
+                [Array]::Clear($b, $pe + 88, 4); [Array]::Clear($b, $pe + $dir, 8)
+                [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b, 0, $len))
+              }
+              $len = (Get-Item -LiteralPath $File).Length
+              if ((Get-Item -LiteralPath $copy).Length -gt $len -and (Plain $File $len) -eq (Plain $copy $len)) {
+                Copy-Item -LiteralPath $copy -Destination $File -Force
+                Write-Host "Reused the signed copy of $name (no signing used)"; exit 0
+              }
+            }
+            Write-Host "Not signed, to save signings: $name"; exit 0
+          }
+          $log = Join-Path $env:RUNNER_TEMP 'signings.log'
+          if ($env:DRY_RUN -eq 'true') { Add-Content $log $name; Write-Host "Test build: would sign $name"; exit 0 }
           $tool = Join-Path $env:RUNNER_TEMP 'CodeSignTool'
           $java = Join-Path $tool 'jdk-11.0.2\bin\java.exe'
           $jar = Get-ChildItem (Join-Path $tool 'jar') -Filter 'code_sign_tool-*.jar' | Select-Object -First 1
           $env:CODE_SIGN_TOOL_PATH = $tool
-          Write-Host "Signing $(Split-Path $File -Leaf)"
-          # makensis hands over the uninstaller as nstXXXX.tmp, which CodeSignTool refuses
-          # ("Unsupported file format"): sign a .exe copy and put it back.
-          $target = $File
-          if ([IO.Path]::GetExtension($File).ToLower() -notin '.exe', '.dll', '.msi') {
-            $target = Join-Path $env:RUNNER_TEMP ("esign-" + [guid]::NewGuid().ToString('N') + ".exe")
-            Copy-Item -LiteralPath $File -Destination $target
-          }
+          Write-Host "Signing $name"
           for ($try = 1; $try -le 3; $try++) {
-            Add-Content (Join-Path $env:RUNNER_TEMP 'signings.log') (Split-Path $File -Leaf)
+            # A hard stop: two files, with room for two more tries. Each try may use a signing.
+            if ((Test-Path $log) -and @(Get-Content $log).Count -ge 4) { Write-Error 'Stopped: this build already used 4 signings'; exit 1 }
+            Add-Content $log $name
             Push-Location $tool
             try {
-              $out = & $java -Xmx1024M -jar $jar.FullName sign "-username=$env:ES_USERNAME" "-password=$env:ES_PASSWORD" "-credential_id=$env:CREDENTIAL_ID" "-totp_secret=$env:ES_TOTP_SECRET" "-input_file_path=$target" '-override=true' 2>&1 | Out-String
+              $out = & $java -Xmx1024M -jar $jar.FullName sign "-username=$env:ES_USERNAME" "-password=$env:ES_PASSWORD" "-credential_id=$env:CREDENTIAL_ID" "-totp_secret=$env:ES_TOTP_SECRET" "-input_file_path=$File" '-override=true' 2>&1 | Out-String
             } finally { Pop-Location }
             # CodeSignTool can exit 0 on failure, so trust only the file's signature.
-            $sig = Get-AuthenticodeSignature -FilePath $target
-            if ($sig.Status -eq 'Valid') {
-              if ($target -ne $File) { Copy-Item -LiteralPath $target -Destination $File -Force; Remove-Item -LiteralPath $target }
-              Write-Host "Signed by $($sig.SignerCertificate.Subject)"; exit 0
-            }
+            $sig = Get-AuthenticodeSignature -FilePath $File
+            if ($sig.Status -eq 'Valid') { Write-Host "Signed by $($sig.SignerCertificate.Subject)"; exit 0 }
             Write-Host "Try $try failed ($($sig.Status)): $($out.Trim())"
             Start-Sleep -Seconds (10 * $try)
           }
@@ -188,13 +231,16 @@ jobs:
         with:
           projectPath: src/apps/desktop
           tauriScript: pnpm tauri
-          tagName: ${{ env.TAG }}
+          # Only the .exe installer: the .msi needs a second signed app .exe and a signing of its own.
+          args: --bundles nsis
+          # A test build makes no release.
+          tagName: ${{ github.event.inputs.dry_run != 'true' && env.TAG || '' }}
           # latest.json: installed apps read it from the newest release to update themselves.
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
-          releaseName: HeistCut Desktop ${{ env.TAG }}
+          releaseName: ${{ github.event.inputs.dry_run != 'true' && format('HeistCut Desktop {0}', env.TAG) || '' }}
           releaseBody: |
-            HeistCut Desktop for Windows. Download the `-setup.exe` below (or the `.msi`).
+            HeistCut Desktop for Windows. Download the `-setup.exe` below.
             Sign in with your HeistCut account, then drop a video or paste a YouTube / Twitch link:
             clips are made on your computer and saved in your Videos folder. The macOS version is coming soon.
           # Stays a draft until the signature check below passes.
@@ -205,16 +251,22 @@ jobs:
         if: env.HAS_SIGNER == 'true'
         shell: pwsh
         run: |
-          # Check what ships: the installers and the app .exe packed inside each of them (the copy
+          # Check what ships: the installer and the app .exe packed inside it (the copy
           # left in target/release is not the one that ships), and the tool packs the app downloads.
           $setup = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter *-setup.exe -File | Select-Object -First 1
-          $msi = Get-ChildItem src-tauri/target/release/bundle/msi -Filter *.msi -File | Select-Object -First 1
-          if (-not $setup -or -not $msi) { Write-Output "::error::The setup .exe or .msi is missing"; exit 1 }
+          if (-not $setup) { Write-Output "::error::The setup .exe is missing"; exit 1 }
           $out = Join-Path $env:RUNNER_TEMP 'unpacked'
           7z x $setup.FullName "-o$out\nsis" -y | Out-Null
-          Start-Process msiexec.exe -Wait -ArgumentList @('/a', "`"$($msi.FullName)`"", '/qn', "TARGETDIR=`"$out\msi`"")
           $inner = @(Get-ChildItem $out -Recurse -File -Filter heistcut.exe)
-          if ($inner.Count -lt 2) { Write-Output "::error::Could not find heistcut.exe inside both installers (found $($inner.Count))"; exit 1 }
+          if ($inner.Count -lt 1) { Write-Output "::error::Could not find heistcut.exe inside the installer"; exit 1 }
+          # The helper DLLs that ship: signed copies are reused, so say so if one has none (Tauri was updated).
+          Get-ChildItem $out -Recurse -File -Filter *.dll | Where-Object { $_.FullName -like '*PLUGINSDIR*' } | ForEach-Object {
+            if ((Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid') { Write-Output "::warning::$($_.Name) in the installer isn't signed" } else { Write-Output "helper signed: $($_.Name)" }
+          }
+          $log = Join-Path $env:RUNNER_TEMP 'signings.log'
+          $used = if (Test-Path $log) { @(Get-Content $log).Count } else { 0 }
+          Write-Output "eSigner signings used by this build: $used"
+          if ($env:DRY_RUN -eq 'true') { Write-Output "Test build: a real release would use the signings above"; exit 0 }
           # The tool packs this build downloads on first start: exactly the manifest's size and
           # SHA-256, every file signed, and the tools start (DLLs found, FFmpeg has libass).
           $m = Get-Content src/engine/tools-manifest.json -Raw | ConvertFrom-Json
@@ -236,30 +288,22 @@ jobs:
           }
           if (-not (& (Join-Path $packDir 'ffmpeg.exe') -hide_banner -filters 2>$null | Select-String ' ass ')) { Write-Output "::error::FFmpeg in the tool packs has no libass (captions)"; exit 1 }
           $tools = @(Get-ChildItem $packDir -File | Where-Object { $_.Extension -in '.exe', '.dll' })
-          # The NSIS uninstaller is only written when the app is installed: install it quietly
-          # (current user, own folder) and check the uninstaller it leaves behind.
-          $installed = Join-Path $env:RUNNER_TEMP 'installed'
-          Start-Process $setup.FullName -Wait -ArgumentList @('/S', "/D=$installed")
-          $uninst = @(Get-ChildItem $installed -File -Filter uninstall.exe -ErrorAction SilentlyContinue)
-          if ($uninst.Count -ne 1) { Write-Output "::error::The installer left no uninstall.exe in $installed"; exit 1 }
-          $files = @($setup, $msi) + $inner + $uninst + $tools
+          $files = @($setup) + $inner + $tools
           $bad = 0
           foreach ($f in $files) {
             $s = Get-AuthenticodeSignature -FilePath $f.FullName
             $who = $s.SignerCertificate.Subject
-            $label = if ($f.FullName.StartsWith($out)) { "inside " + $f.FullName.Substring($out.Length + 1).Split([char]92)[0] + ": " + $f.Name } elseif ($f.FullName.StartsWith($installed)) { "installed: " + $f.Name } elseif ($f.FullName.StartsWith($packDir)) { "tool pack: " + $f.Name } else { $f.Name }
+            $label = if ($f.FullName.StartsWith($out)) { "inside " + $f.FullName.Substring($out.Length + 1).Split([char]92)[0] + ": " + $f.Name } elseif ($f.FullName.StartsWith($packDir)) { "tool pack: " + $f.Name } else { $f.Name }
             Write-Output ("{0,-45} {1,-8} {2}" -f $label, $s.Status, $who)
             if ($s.Status -ne 'Valid' -or $who -notmatch 'Code Rivals') { $bad++ }
             if (-not $s.TimeStamperCertificate) { Write-Output "::error::$label has no timestamp"; $bad++ }
           }
-          $log = Join-Path $env:RUNNER_TEMP 'signings.log'
-          $used = if (Test-Path $log) { @(Get-Content $log).Count } else { 0 }
-          Write-Output "eSigner signings used by this build: $used"
           if ($bad) { Write-Output "::error::$bad check(s) failed: not every file is signed by Code Rivals Ltd with a timestamp. The release stays a draft."; exit 1 }
           $sig = Get-AuthenticodeSignature -FilePath $setup.FullName
           "### Windows publisher`n``$($sig.SignerCertificate.GetNameInfo('SimpleName', $false))```n`neSigner signings used: $used ($($files.Count) shipped files checked)" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Publish the release
+        if: github.event.inputs.dry_run != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

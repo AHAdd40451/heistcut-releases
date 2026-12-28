@@ -2,7 +2,8 @@
 # FFmpeg + ffprobe (shared build) and Whisper and yt-dlp in the "core" pack, Deno (YouTube) in
 # the "deno" pack. They live in their own release, "tools-<version>", marked pre-release and never
 # latest, so the website's download page keeps pointing at the app. Only run this when a tool
-# version changes: each run signs every tool again (about 40 eSigner signings).
+# version changes: each run signs every tool again (27 of the 240 signings a YEAR that all our
+# apps share), so it runs only with owner_said_yes=true.
 #
 # After a run, copy the manifest from the run summary (or the release's tools-manifest.json)
 # into apps/desktop/src/engine/tools-manifest.json in the source repo and release the app:
@@ -10,7 +11,7 @@
 #
 # Secrets: SOURCE_DEPLOY_KEY, and ES_USERNAME, ES_PASSWORD, CREDENTIAL_ID, ES_TOTP_SECRET
 # (given only to the "Sign the tools" step, as environment variables).
-# Run: gh workflow run tools-release.yml -R AHAdd40451/heistcut-releases -f version=2026.11.27
+# Run: gh workflow run tools-release.yml -R AHAdd40451/heistcut-releases -f version=2026.11.27 -f owner_said_yes=true
 name: Release desktop video tools
 
 on:
@@ -22,6 +23,10 @@ on:
       source_ref:
         description: "Branch or tag of the source repo (its fetch and pack scripts)"
         default: main
+      owner_said_yes:
+        description: "The owner clearly said yes to THIS release (27 of 240 signings a year, shared by all apps)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -37,6 +42,13 @@ jobs:
       TAG: tools-${{ github.event.inputs.version }}
       HAS_SIGNER: ${{ secrets.ES_USERNAME != '' && secrets.ES_PASSWORD != '' && secrets.CREDENTIAL_ID != '' && secrets.ES_TOTP_SECRET != '' }}
     steps:
+      - name: Has the owner said yes?
+        shell: bash
+        working-directory: .
+        run: |
+          if [ "${{ github.event.inputs.owner_said_yes }}" = "true" ]; then exit 0; fi
+          echo "::error::This signs 27 files with SSL.com, which costs money. Ask the owner first, then run it with -f owner_said_yes=true."; exit 1
+
       - name: Check out private source (read-only deploy key)
         uses: actions/checkout@v4
         with:
